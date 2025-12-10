@@ -20,14 +20,12 @@ using std::cout;
 using std::endl;
 using std::string;
 
-namespace {
-
 /**
  * An RAII wrapper for managing the terminal in raw mode.
  * The constructor enables raw mode, and the destructor restores the original
  * mode.
  */
-class RawModeTerminal {
+class Shell::RawModeTerminal {
   public:
     RawModeTerminal() {
         // Get the original terminal attributes
@@ -54,11 +52,11 @@ class RawModeTerminal {
     termios m_orig_termios;
 };
 
-std::string getLineRaw(const std::string& prompt) {
+string Shell::getLineRaw(const string& prompt) {
     // The RawModeTerminal object handles setup and teardown automatically.
     RawModeTerminal raw_mode;
 
-    std::string line;
+    string line;
     char c;
     while (read(STDIN_FILENO, &c, 1) == 1) {
         if (iscntrl(c)) {
@@ -76,6 +74,44 @@ std::string getLineRaw(const std::string& prompt) {
                     // Move cursor back, write space, move back again
                     write(STDOUT_FILENO, "\b \b", 3);
                 }
+            } else if (c == '\033') {
+                // We got an escape sequence, so we need to read the next two
+                // chars.
+                char seq[2];
+                if (read(STDIN_FILENO, &seq[0], 1) != 1) {
+                    continue;
+                }
+                if (read(STDIN_FILENO, &seq[1], 1) != 1) {
+                    continue;
+                }
+
+                if (seq[0] == '[') {
+                    if (seq[1] == 'A') { // Up arrow
+                        if (m_history_idx > 0) {
+                            m_history_idx--;
+                            // Clear the current line
+                            for (size_t i = 0; i < line.length(); ++i) {
+                                write(STDOUT_FILENO, "\b \b", 3);
+                            }
+                            line = m_history[m_history_idx];
+                            write(STDOUT_FILENO, line.c_str(), line.length());
+                        }
+                    } else if (seq[1] == 'B') { // Down arrow
+                        if (m_history_idx < m_history.size()) {
+                            m_history_idx++;
+                            // Clear the current line
+                            for (size_t i = 0; i < line.length(); ++i) {
+                                write(STDOUT_FILENO, "\b \b", 3);
+                            }
+                            if (m_history_idx == m_history.size()) {
+                                line.clear();
+                            } else {
+                                line = m_history[m_history_idx];
+                            }
+                            write(STDOUT_FILENO, line.c_str(), line.length());
+                        }
+                    }
+                }
             }
         } else {
             line += c;
@@ -84,20 +120,17 @@ std::string getLineRaw(const std::string& prompt) {
     }
     return line;
 }
-} // namespace
 
 /**
  * A default constructor. It initializes the home directory.
  */
 Shell::Shell() {
     m_prompt = "[sash " + std::to_string(getpid()) + "]$ ";
-    m_builtinMap = {{"cd", &Cd::run},
-                    {"pwd", &Pwd::run},
-                    {"history", [this](const Command& cmd) {
-                         History history(m_history);
-                         return history.run(cmd);
-                     }}};
+    m_builtinMap = {{"cd", [](Shell&, const Command& cmd) { return Cd::run(cmd); }},
+                    {"pwd", [](Shell&, const Command& cmd) { return Pwd::run(cmd); }},
+                    {"history", [](Shell& shell, const Command& cmd) { return History::run(cmd, shell.getHistory()); }}};
 }
+
 
 /**
  * Initialize the shell.
@@ -139,6 +172,7 @@ int Shell::run() {
      * run each command. */
     while (true) {
         std::cout << m_prompt << std::flush;
+        m_history_idx = m_history.size();
         line = getLineRaw(m_prompt);
         if (!line.empty() && (m_history.empty() || line != m_history.back())) {
             m_history.push_back(line);
@@ -163,7 +197,7 @@ int Shell::execute(const Command& cmd) {
      * /bin. */
     auto it = m_builtinMap.find(cmd.getExecutable());
     if (it != m_builtinMap.end()) {
-        return it->second(cmd);
+        return it->second(*this, cmd);
     }
 
     else {
